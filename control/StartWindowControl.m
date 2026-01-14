@@ -13,7 +13,11 @@ NSString*  TaglineFormat = @"tagline-%d";
 NSString*  fdaPreferencesUrl =
   @"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 
-NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
+// Used for the second step (FDA Verification), switched to Safari for reliability
+NSString*  checkFdaPermissionsPath = @"~/Library/Safari";
+
+// Track if we have already shown the success message
+NSString* StartupChecksPassedKey = @"StartupChecksPassed";
 
 @interface StartWindowControl (PrivateMethods)
 
@@ -22,16 +26,22 @@ NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
 
 @property (nonatomic, readonly) NSString *appVersionString;
 
+- (void) performStartupChecks;
+- (void) showDriveAccessAlert;
+- (void) showFdaAlert;
+- (void) showSuccessAlert;
 - (BOOL) hasFdaPermissions;
 - (BOOL) suppressFdaSheetEnabled;
-- (BOOL) shouldShowFdaWarningSheet;
-- (void) showFdaWarningSheet;
 - (void) handleSuppressFdaWarningButton:(id)sender;
 - (void) handleEditFdaPreferences;
+- (void) promptForRootDriveSelection;
+- (void) restorePermission;
 
 @end // @interface StartWindowControl (PrivateMethods)
 
-@implementation StartWindowControl
+@implementation StartWindowControl {
+    BOOL _driveAccessActive;
+}
 
 - (instancetype) initWithMainMenuControl:(MainMenuControl *)mainMenuControlVal {
   if (self = [super initWithWindow: nil]) {
@@ -45,6 +55,7 @@ NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
     tagLineIndex = arc4random_uniform(numTagLines);
 
     forceReloadOnShow = NO;
+    _driveAccessActive = NO;
   }
   return self;
 }
@@ -71,6 +82,9 @@ NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
   [recentScansView sizeLastColumnToFit];
 
   [self setTagLineField];
+  
+  // Step 0: Attempt to restore previous drive access silently
+  [self restorePermission];
 }
 
 
@@ -179,9 +193,8 @@ NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
 
   [super showWindow: sender];
 
-  if ([self shouldShowFdaWarningSheet]) {
-    [self showFdaWarningSheet];
-  }
+  // Initiate the two-step verification process
+  [self performStartupChecks];
 }
 
 // Invoked because the controller is the delegate for the window.
@@ -230,7 +243,93 @@ NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
   return [NSBundle.mainBundle objectForInfoDictionaryKey: @"CFBundleShortVersionString"];
 }
 
+- (void) performStartupChecks {
+    // STEP 1: Check Drive Access (Sandbox)
+    // If we haven't successfully restored permissions to the drive, ask for them.
+    if (!_driveAccessActive) {
+        // Reset success flag because we have regression/failure
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:StartupChecksPassedKey];
+        [self showDriveAccessAlert];
+        return; // Don't check FDA until this is resolved
+    }
+    
+    // STEP 2: Check Full Disk Access (Privacy)
+    // We only reach here if we HAVE drive access.
+    if (![self hasFdaPermissions]) {
+        // Reset success flag because we have regression/failure
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:StartupChecksPassedKey];
+        
+        if (![self suppressFdaSheetEnabled]) {
+            [self showFdaAlert];
+        }
+        return;
+    }
+    
+    // STEP 3: Setup Complete (Success)
+    // All checks passed. If this is the first time (or first time since failure), verify with user.
+    if (![NSUserDefaults.standardUserDefaults boolForKey:StartupChecksPassedKey]) {
+        [self showSuccessAlert];
+    }
+}
+
+- (void) showDriveAccessAlert {
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    [alert addButtonWithTitle: NSLocalizedString(@"Continue", @"FDA warning sheet")];
+    [alert addButtonWithTitle: CANCEL_BUTTON_TITLE];
+    
+    alert.messageText = NSLocalizedString
+        (@"Drive Access Required", @"FDA warning sheet");
+    
+    alert.informativeText = NSLocalizedString
+        (@"GrandPerspective needs access to your drive to verify permissions and scan files. Please select your main drive (e.g. Macintosh HD) in the following prompt.", @"FDA warning sheet");
+
+    [alert beginSheetModalForWindow: self.window completionHandler: ^(NSModalResponse returnCode) {
+        if (returnCode == NSAlertFirstButtonReturn) {
+            [self promptForRootDriveSelection];
+        }
+    }];
+}
+
+- (void) showFdaAlert {
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    
+    // Options: Fix it, or Continue anyway
+    [alert addButtonWithTitle: NSLocalizedString(@"Edit System Preferences", @"FDA warning sheet")];
+    [alert addButtonWithTitle: NSLocalizedString(@"Continue", @"FDA warning sheet")];
+    
+    alert.messageText = NSLocalizedString
+      (@"GrandPerspective seems to lack Full Disk Access permissions",
+      @"FDA warning sheet");
+    
+    alert.informativeText = NSLocalizedString
+      (@"This may limit the disk content it can see. To remedy this, you can grant the permissions via the System Preferences.",
+       @"FDA warning sheet");
+
+    alert.showsSuppressionButton = YES;
+    alert.suppressionButton.target = self;
+    alert.suppressionButton.action = @selector(handleSuppressFdaWarningButton:);
+    alert.suppressionButton.title = NSLocalizedString(@"Do not show again", @"FDA warning sheet");
+    alert.suppressionButton.state = ([self suppressFdaSheetEnabled] ? NSControlStateValueOn : NSControlStateValueOff);
+
+    [alert beginSheetModalForWindow: self.window completionHandler: ^(NSModalResponse returnCode) {
+        if (returnCode == NSAlertFirstButtonReturn) {
+            [self handleEditFdaPreferences];
+        }
+    }];
+}
+
+- (void) showSuccessAlert {
+    NSAlert *successAlert = [[[NSAlert alloc] init] autorelease];
+    successAlert.messageText = NSLocalizedString(@"Setup Complete", @"FDA success");
+    successAlert.informativeText = NSLocalizedString(@"Full Disk Access is verified.", @"FDA success");
+    [successAlert runModal];
+    
+    // Mark as passed so we don't annoy the user next time
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:StartupChecksPassedKey];
+}
+
 - (BOOL) hasFdaPermissions {
+  // Verifying TCC/Privacy permissions requires Drive Access to be active first.
   NSString *path = checkFdaPermissionsPath.stringByExpandingTildeInPath;
   NSString *tildeReplacement = [path substringToIndex:
                                 path.length - checkFdaPermissionsPath.length + 1];
@@ -256,54 +355,87 @@ NSString*  checkFdaPermissionsPath = @"~/Library/Containers/com.apple.stocks";
   return YES;
 }
 
+- (void) promptForRootDriveSelection {
+  NSOpenPanel *openPanel = [NSOpenPanel openPanel];
+  [openPanel setCanChooseFiles:NO];
+  [openPanel setCanChooseDirectories:YES];
+  [openPanel setAllowsMultipleSelection:NO];
+  [openPanel setPrompt:NSLocalizedString(@"Select Drive", @"Open panel prompt")];
+  [openPanel setMessage:NSLocalizedString(@"Select your main drive (e.g. Macintosh HD)", @"Open panel message")];
+  
+  // Set directory to /Volumes so the user sees the list of drives
+  [openPanel setDirectoryURL:[NSURL fileURLWithPath:@"/Volumes"]];
+
+  [openPanel beginSheetModalForWindow:self.window completionHandler:^(NSInteger result) {
+    if (result == NSModalResponseOK) {
+      NSURL *selectedUrl = openPanel.URL;
+      NSLog(@"User selected URL: %@", selectedUrl.path);
+
+      // 1. Create persistence bookmark
+      NSError *error = nil;
+      NSData *bookmarkData = [selectedUrl bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
+                           includingResourceValuesForKeys:nil
+                                            relativeToURL:nil
+                                                    error:&error];
+      
+      if (bookmarkData) {
+          [NSUserDefaults.standardUserDefaults setObject:bookmarkData forKey:@"FdaBookmark"];
+          [NSUserDefaults.standardUserDefaults synchronize];
+      } else {
+          NSLog(@"Failed to create bookmark: %@", error);
+      }
+
+      // 2. Activate permissions for this session
+      BOOL accessing = [selectedUrl startAccessingSecurityScopedResource];
+      if (accessing) {
+          _driveAccessActive = YES;
+      } else {
+          NSLog(@"Failed to access security scoped resource for: %@", selectedUrl);
+      }
+
+      // 3. Immediately trigger the next step (FDA Check)
+      if (_driveAccessActive) {
+          if ([self hasFdaPermissions]) {
+              // Both checks passed! Show Success.
+              [self showSuccessAlert];
+          } else {
+              // Drive access good, FDA bad.
+              [NSUserDefaults.standardUserDefaults setBool:NO forKey:StartupChecksPassedKey];
+              [self showFdaAlert];
+          }
+      } else {
+          // Failed to get drive access
+          [NSUserDefaults.standardUserDefaults setBool:NO forKey:StartupChecksPassedKey];
+      }
+    }
+  }];
+}
+
+- (void) restorePermission {
+    NSData *bookmarkData = [NSUserDefaults.standardUserDefaults objectForKey:@"FdaBookmark"];
+    if (!bookmarkData) return;
+
+    NSError *error = nil;
+    BOOL isStale = NO;
+    NSURL *allowedUrl = [NSURL URLByResolvingBookmarkData:bookmarkData
+                                                  options:NSURLBookmarkResolutionWithSecurityScope
+                                            relativeToURL:nil
+                                      bookmarkDataIsStale:&isStale
+                                                    error:&error];
+
+    if (allowedUrl) {
+        if ([allowedUrl startAccessingSecurityScopedResource]) {
+            NSLog(@"Restored drive access to: %@", allowedUrl.path);
+            _driveAccessActive = YES;
+        }
+    }
+}
+
 - (BOOL) suppressFdaSheetEnabled {
   NSUserDefaults  *userDefaults = NSUserDefaults.standardUserDefaults;
   NSString  *suppressVersion = [userDefaults stringForKey: SuppressFdaWarningSheetKey];
 
   return [suppressVersion isEqualToString: self.appVersionString];
-}
-
-- (BOOL) shouldShowFdaWarningSheet {
-  // Always check, even when warning should be suppressed. This way, the log always contains the
-  // outcome of the FDA check, which can be helpful for trouble-shooting.
-  if ([self hasFdaPermissions]) {
-    return NO;
-  }
-
-  if ([self suppressFdaSheetEnabled]) {
-    return NO;
-  }
-
-  return YES;
-}
-
-- (void) showFdaWarningSheet {
-  NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-
-  // First button is for the main/default action
-  [alert addButtonWithTitle: NSLocalizedString(@"Edit System Preferences", @"FDA warning sheet")];
-  [alert addButtonWithTitle: CANCEL_BUTTON_TITLE];
-  alert.messageText = NSLocalizedString
-    (@"GrandPerspective seems to lack Full Disk Access permissions",
-     @"FDA warning sheet");
-  [alert setInformativeText: NSLocalizedString
-    (@"This may limit the disk content it can see. To remedy this, you can grant the permissions via the System Preferences.",
-     @"FDA warning sheet")
-  ];
-
-  alert.showsSuppressionButton = YES;
-  alert.suppressionButton.target = self;
-  alert.suppressionButton.action = @selector(handleSuppressFdaWarningButton:);
-  alert.suppressionButton.title = NSLocalizedString(@"Do not show again", @"FDA warning sheet");
-
-  alert.suppressionButton.state = ([self suppressFdaSheetEnabled]
-                                   ? NSControlStateValueOn : NSControlStateValueOff);
-
-  [alert beginSheetModalForWindow: self.window completionHandler: ^(NSModalResponse returnCode) {
-    if (returnCode == NSAlertFirstButtonReturn) {
-      [self handleEditFdaPreferences];
-    }
-  }];
 }
 
 - (void) handleSuppressFdaWarningButton:(id)sender {
